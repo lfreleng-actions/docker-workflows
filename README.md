@@ -72,11 +72,17 @@ Model B publishes this tag set per image, sharing one timestamp per
 run (the Jenkins `include-docker-push.sh`/fabric8 idiom):
 
 ```text
+<method tag>             under a tag_method: latest, the stream
+                         name or the image's container-tag.yaml tag
 X.Y.Z-SNAPSHOT-latest    rolling snapshot
 X.Y-STAGING-latest       rolling staging
 X.Y.Z-<ts>Z              immutable, promotable tag (what container
                          release files reference)
 ```
+
+The last three need a `version.properties` version. With a
+`tag_method` and no `version.properties`, the method's tag stands
+alone; see [Tag methods](#tag-methods).
 
 ## Registry Capability
 
@@ -263,9 +269,9 @@ gerrit-validate -> { repository-metadata | docker-metadata
   | resolve-version | check-release }
 docker-metadata -> { dockerfile-lint | build }
 build -> { tests | sbom -> grype }
-{ resolve-version | dockerfile-lint | tests | sbom | grype }
-  -> snapshot-publish
 check-release -> release-publish
+{ resolve-version | dockerfile-lint | tests | sbom | grype
+  | release-publish } -> snapshot-publish
 ```
 
 The merge lane gates, then stages. Its lint, test, SBOM and Grype
@@ -279,6 +285,16 @@ gate passes; it depends on `sbom` directly as well as through
 switched off by its input does not hold it back. `release-publish`
 promotes staged images and builds nothing, so the gates do not apply
 to it.
+
+Promotion copies whatever a staged tag points at, and
+`snapshot-publish` rewrites mutable tags: `latest`, a stream name, a
+`container-tag.yaml` tag and the rolling LF tags. To make a
+release-file merge promote the images staged before it, not the ones
+it rebuilds, `snapshot-publish` runs after the same run's
+`release-publish`, whatever that job's result. It also joins the
+promotion concurrency group described under
+[Moving `latest`](#moving-latest), so no merge on another branch
+rewrites a tag while a promotion of the repository reads it.
 
 ## Image Discovery
 
@@ -992,6 +1008,8 @@ and `grype_bypass_repository`):
 | `push_latest`              | boolean | `false`     | Move each promoted image's `latest` too, as `latest_policy` allows                      |
 | `latest_policy`            | string  | `'highest'` | `highest` or `always`; see [Moving `latest`](#moving-latest)                            |
 | `dry_run`                  | boolean | `false`     | Exercise the publish/promotion lanes without credentials or pushes                      |
+| `tag_method`               | string  | `''`        | `''`, `latest`, `stream` or `yaml-file`; see [Tag methods](#tag-methods)                |
+| `tag_stream`               | string  | `''`        | Stream name staged as the tag under `tag_method: stream`; required there                |
 | `grype_only_fixed`         | boolean | `false`     | Count findings that have a fix alone; see Dependency-change gating                      |
 | `grype_dependency_policy`  | string  | `'all'`     | `all` or `declared`: which findings count against `grype_fail_on`                       |
 | `grype_transitive_fail_on` | string  | `'none'`    | Inherited-package bar under `declared`; no effect on image SBOMs                        |
@@ -1017,6 +1035,9 @@ Outputs, each a job result (`success`, `failure`, `cancelled` or
 Two more report the change scoping, as in `build-test.yaml`:
 `selection_reason` (`all`, `changed`, `shared` or `none`) and, under
 `select_changed`, `changes_resolved` (`true` or `false`).
+`snapshot_tags` is a JSON array of every `<registry>/<path>:<tag>`
+reference the snapshot publish pushed, or under `dry_run` would have
+pushed, and stays empty when the publish did not run.
 
 A failing lint, test, SBOM or Grype job blocks the snapshot publish
 and nothing stages. The `*_permit_fail` inputs, or the
@@ -1044,6 +1065,45 @@ joined by a single `.` or `_`, a doubled `__`, or one or more `-` —
 because anything else fails when Docker or crane parses the
 reference, and the input check exists to catch that before a publish
 begins.
+
+#### Tag methods
+
+global-jjb's `gerrit-docker-merge` jobs publish one tag per image,
+chosen by `container-tag-method`, and never read
+`version.properties`. `tag_method` carries that choice over:
+
+<!-- markdownlint-disable MD013 -->
+
+| Jenkins `container-tag-method` | `merge.yaml` inputs                         | Method's tag                                                   |
+| ------------------------------ | ------------------------------------------- | -------------------------------------------------------------- |
+| (not set)                      | `tag_method: ''` (the default)              | None: the LF tag set alone, as before                          |
+| `latest` (the Jenkins default) | `tag_method: latest`                        | `latest`                                                       |
+| `stream`                       | `tag_method: stream`, `tag_stream: <name>`  | The job's stream name (`master`, `london`, ...)                |
+| `yaml-file`                    | `tag_method: yaml-file`                     | The `tag` key of `container-tag.yaml` in the image's context   |
+| `git-describe`                 | Not supported                               | The lane refuses it                                            |
+
+<!-- markdownlint-enable MD013 -->
+
+A Jenkins job that sets no method uses `latest`, so migrate it with
+`tag_method: latest`. With a method, an image stages under the
+method's tag and, when `version.properties` holds a version, the LF
+tag set after it, so release files naming either kind of tag keep
+working. With a method and no `version.properties`, the method's tag
+stands alone; with no method, `version.properties` stays
+mandatory. `yaml-file` reads the file
+[docker-build-matrix-action](https://github.com/lfreleng-actions/docker-build-matrix-action)
+finds through its `tag_files` input: an `images` entry's `tag_file`,
+else `<context>/container-tag.yaml`. An image without one gets the LF
+tag set alone, and fails the publish when there is no version.
+
+[docker-tags-action](https://github.com/lfreleng-actions/docker-tags-action)
+computes every tag; an image a `build_command` produced, which
+discovery does not list, takes the tags every image shares. The
+`gerrit-validate` job refuses an unknown `tag_method`, and `stream`
+without a `tag_stream` that is a valid Docker tag, before anything
+builds. `push_latest` and `latest_policy` are separate: they move
+`latest` on the release registry at promotion, while `tag_method:
+latest` stages `latest` on the snapshot registry.
 
 ### Egress allow-list
 
@@ -1130,7 +1190,8 @@ repository-path form where a release file needs that freedom.
 Optional secrets: `OP_SERVICE_ACCOUNT_TOKEN`/`VAULT_MAPPING_JSON`
 (the 1Password credential model shared across the workflow families;
 the publish jobs skip with a warning when unset). The version comes
-from `version.properties` at the project root, and release promotion
+from `version.properties` at the project root (optional with a
+`tag_method`), and release promotion
 triggers on merged `releases/` or `.releases/` files with
 `distribution_type: container` (the LF self-release container
 schema, including its optional `container_pull_registry`/
@@ -1215,9 +1276,9 @@ which reads each image's tags with `crane ls`; the release lane's
 `promote-release` job decides the Latest GitHub release itself.
 That job runs one release at a time per target repository, in a
 concurrency group with `queue: max` that the merge lane's promotion
-shares, so a run for another tag cannot publish between a decision
-and the write it makes, and GitHub keeps waiting releases in the
-queue (up to 100) instead of cancelling them. Where registries
+and snapshot publish share, so a run for another tag cannot publish
+between a decision and the write it makes, and GitHub keeps waiting
+releases in the queue (up to 100) instead of cancelling them. Where registries
 overlap, so one image repository appears twice among the pushed
 images, `docker-promote-action` collapses the duplicates and moves
 that repository's `latest` once. It refuses two different digests

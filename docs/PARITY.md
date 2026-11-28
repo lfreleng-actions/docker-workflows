@@ -146,7 +146,7 @@ Unless noted, Jenkins paths below are global-jjb paths.
 | Maven-built images       | `gerrit-maven-docker-stage`: JDK, Maven settings, `maven-patch-release.sh`, then `mvn` with the docker profile (`jjb/lf-maven-jobs.yaml:1201-1245`)                                                                                                   | `build_command` runs a command, but the lanes set up no JDK, Maven or `settings.xml`                                                                                                                                   | Gap     | #108                 |
 | Staging push and tag set | Per pom for Maven images (`sdc-docker-base`: `${project.version}-${timestamp}`, `${project.version}-latest`); one tag per job for plain Dockerfiles; ONAP `jjb/include-docker-push.sh` pushes `SNAPSHOT-<ts>Z`, `STAGING-<ts>Z`, `X.Y-STAGING-latest` | `merge.yaml` pushes `X.Y.Z-SNAPSHOT-latest`, `X.Y-STAGING-latest`, `X.Y.Z-<ts>Z` per image on every merge                                                                                                              | Partial | #31, #37             |
 | Staging trigger          | Maven: Gerrit comment, optional cron; plain Dockerfile: every merge plus weekly                                                                                                                                                                       | Every merge                                                                                                                                                                                                            | Partial | Decision, section 5  |
-| Tag methods              | `latest`, `stream`, `git-describe`, `yaml-file` (`shell/docker-get-container-tag.sh:27-47`); `yaml-file` reads `container-tag.yaml` from `container-tag-yaml-dir`, else `docker-root`                                                                 | None; one tag set for every repository                                                                                                                                                                                 | Gap     | #109, #31, #37       |
+| Tag methods              | `latest`, `stream`, `git-describe`, `yaml-file` (`shell/docker-get-container-tag.sh:27-47`); `yaml-file` reads `container-tag.yaml` from `container-tag-yaml-dir`, else `docker-root`                                                                 | `merge.yaml` `tag_method` (`latest`, `stream` with `tag_stream`, `yaml-file`) stages the method's tag before the LF set, or alone with no `version.properties`; the lane refuses `git-describe`                        | Partial | #109                 |
 | Release verify           | `gerrit-release-verify` on a change to `releases/*.yaml` or `.releases/*.yaml`: schema check, semver check, pull of each staged image, checkout of `ref`, locally signed tag; votes (`shell/release-job.sh:740-749,557-559,576-578`)                  | `build-test.yaml`, with the release registries set: `check-release` detects a `releases/` or `.releases/` file and validates it offline and against the schema; `release-verify` checks staged images and release tags | Partial | #119, #155           |
 | Release promotion        | `docker pull`, `docker tag`, `docker push` to `<registry>/<umbrella>/<name>:<tag>`; umbrella from `GERRIT_URL` (`shell/release-job.sh:520-571`)                                                                                                       | `docker-promote-action` copies by digest to `<registry>/<namespace>/<name>:<tag>`, keeping manifest lists; namespace from `namespace_mode`, names relative                                                             | Parity  | #30 (done)           |
 | Skip existing release    | Pull of the release tag first; if present, no copy, and a signature check (`shell/release-job.sh:540-556`)                                                                                                                                            | `docker-promote-action` skips a release tag holding the staged digest; a different digest fails before any write. No signature check (#110)                                                                            | Parity  | #30 (done)           |
@@ -170,10 +170,14 @@ Unless noted, Jenkins paths below are global-jjb paths.
    and the estate actions that do (`maven-build-action`,
    `maven-xml-settings-action`, `maven-stage-prep-action`,
    `credential-load-action`) sit unused by these lanes.
-2. **Tag methods (#109).** The plain Dockerfile repositories
-   (14 in ONAP, plus ODL) tag by `stream`, `latest` or a per-image
-   `container-tag.yaml`, and their release files reference those
-   tags. The merge lane offers one fixed tag set.
+2. **Tag methods (#109, addressed).** The plain Dockerfile
+   repositories (14 in ONAP, plus ODL) tag by `stream`, `latest` or a
+   per-image `container-tag.yaml`, and their release files reference
+   those tags. `merge.yaml` takes the method as `tag_method` and the
+   stream name as `tag_stream`, and stages the method's tag in front
+   of the LF tag set; where the repository has no `version.properties`,
+   the method's tag alone. The lane refuses `git-describe`, which no
+   surveyed project uses.
 3. **Release-file names (#30, addressed).** Jenkins prepends the
    umbrella taken from `GERRIT_URL` (`onap`, `opendaylight`) to each
    release-file name. `merge.yaml` used the name as the full

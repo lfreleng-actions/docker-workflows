@@ -160,6 +160,8 @@ jobs:
       # Optional Docker tuning; empty values auto-discover Dockerfiles:
       # namespace_mode: 'manual'      # none, auto (repo owner) or manual
       # namespace: 'onap'             # publish as <registry>/onap/<name>
+      # tag_method: 'stream'          # latest, stream or yaml-file tag
+      # tag_stream: 'master'          # stream name for tag_method stream
       # images: ''                   # JSON image list + build order
       # build_command: ''            # escape hatch: project tooling builds
       # push_latest: false           # tag promoted releases as 'latest'
