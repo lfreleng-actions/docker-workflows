@@ -206,7 +206,9 @@ yq -r '.jobs."snapshot-publish".steps[]
 publish_case() {
   local status=0 registry="${5:-snap.example}"
   env -i PATH="${work}/bin:${PATH}" HOME="${work}" \
-    GITHUB_STEP_SUMMARY="${work}/summary" IMAGES="$4" VERSION=1.2.3 \
+    GITHUB_STEP_SUMMARY="${work}/summary" GITHUB_OUTPUT="${work}/output" \
+    IMAGES="$4" TAGS_JSON='[]' \
+    COMMON_TAGS='["1.2.3-SNAPSHOT-latest","1.2-STAGING-latest"]' \
     SNAPSHOT_REGISTRY="${registry}" IMAGE_NAMESPACE="$3" DRY_RUN=true \
     bash --noprofile --norc -eo pipefail "${work}/publish.sh" \
     > "${work}/log" 2>&1 || status=$?
