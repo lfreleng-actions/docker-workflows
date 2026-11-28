@@ -1,0 +1,7 @@
+---
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: 2026 The Linux Foundation
+
+# The global-jjb yaml-file tag method's tag for this image; the
+# fixture holds no version.properties, so it is the only tag.
+tag: '0.2.0'

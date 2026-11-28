@@ -935,6 +935,106 @@ jobs:
           expect "${off}" release_publish_result "${OFF_RELEASE}" success
           [ "${failures}" -eq 0 ]
 
+  # Tag methods (#109). Each leg is a dry run of the merge lane whose
+  # snapshot_tags output merge-tag-methods asserts on, beside
+  # merge-dry-run above, which sets no method. The yaml-file leg
+  # builds a fixture with a container-tag.yaml per image and no
+  # version.properties, the case that once failed resolve-version;
+  # the stream leg builds the select-changed fixture, which holds a
+  # version.properties, so the method's tag precedes the LF set.
+  # Lint, SBOM and Grype are off: the build-test legs cover them.
+  merge-tag-yaml-file:
+    name: 'Merge (dry run, tag_method yaml-file)'
+    permissions:
+      contents: read
+    uses: $/.github/workflows/merge.yaml
+    with:
+      path_prefix: 'tests/fixtures/tag-methods'
+      build_timeout_minutes: 5
+      snapshot_registry: 'nexus3.onap.org:10003'
+      release_registry: 'nexus3.onap.org:10002'
+      dry_run: true
+      tag_method: 'yaml-file'
+      lint_enabled: false
+      sbom_enabled: false
+      grype_enabled: false
+
+  merge-tag-stream:
+    name: 'Merge (dry run, tag_method stream)'
+    permissions:
+      contents: read
+    uses: $/.github/workflows/merge.yaml
+    with:
+      path_prefix: 'tests/fixtures/select-changed'
+      build_timeout_minutes: 5
+      snapshot_registry: 'nexus3.onap.org:10003'
+      release_registry: 'nexus3.onap.org:10002'
+      dry_run: true
+      tag_method: 'stream'
+      tag_stream: 'master'
+      lint_enabled: false
+      sbom_enabled: false
+      grype_enabled: false
+
+  merge-tag-methods:
+    name: 'Merge tag methods'
+    needs: ['merge-dry-run', 'merge-tag-yaml-file', 'merge-tag-stream']
+    permissions: {}
+    runs-on: 'ubuntu-latest'
+    timeout-minutes: 2
+    steps:
+      - name: 'Check the staged references'
+        shell: bash
+        env:
+          NONE_TAGS: ${{ needs.merge-dry-run.outputs.snapshot_tags }}
+          # yamllint disable-line rule:line-length
+          YAML_FILE_TAGS: ${{ needs.merge-tag-yaml-file.outputs.snapshot_tags }}
+          STREAM_TAGS: ${{ needs.merge-tag-stream.outputs.snapshot_tags }}
+        run: |
+          # Each image's tags, in push order, with the timestamp of
+          # the promotable tag replaced by <ts>
+          failures=0
+          reg='nexus3.onap.org:10003'
+          by_image() {
+            jq -cS '[.[] | capture("^(?<path>.+):(?<tag>[^:]+)$")
+              | .tag |= sub("-[0-9]{8}T[0-9]{6}Z$"; "-<ts>")]
+              | group_by(.path) | map({(.[0].path): map(.tag)}) | add' \
+              <<< "${1:-null}" 2>/dev/null || echo 'invalid'
+          }
+          expect() {
+            if [ "$2" = "$3" ]; then
+              echo "ok: $1: $2"
+            else
+              echo "::error::$1: expected '$3' but got '${2:-absent}'"
+              failures=$((failures + 1))
+            fi
+          }
+          # Every image takes its own file's tag and nothing else
+          expect 'yaml-file' "$(by_image "${YAML_FILE_TAGS}")" \
+            "{\"${reg}/tag-one\":[\"0.1.0\"],\"${reg}/tag-two\":[\"0.2.0\"]}"
+          # The stream name, then the LF set from version 0.0.1
+          lf='["master","0.0.1-SNAPSHOT-latest","0.0-STAGING-latest","0.0.1-<ts>"]'
+          expect 'stream' "$(by_image "${STREAM_TAGS}")" \
+            "$(jq -cS --arg r "${reg}" --argjson t "${lf}" -n \
+              '{"\($r)/select-base": $t, "\($r)/select-child": $t,
+                "\($r)/select-leaf": $t}')"
+          # No method: the LF set alone, for one version, on every
+          # image the fixture builds, under the lane's namespace
+          none=$(by_image "${NONE_TAGS}")
+          expect 'no method' "$(jq -c --arg r "${reg}" '
+            (to_entries[0].value[0] | sub("-SNAPSHOT-latest$"; "")) as $v
+            | ($v | sub("\\.[0-9]+$"; "")) as $mm
+            | length > 0 and all(to_entries[];
+                (.key | startswith("\($r)/lfreleng-actions/"))
+                and .value == ["\($v)-SNAPSHOT-latest",
+                  "\($mm)-STAGING-latest", "\($v)-<ts>"])' \
+            <<< "${none}" 2>/dev/null)" true
+          # One timestamp per run
+          expect 'one shared timestamp' "$(jq -r '[.[]
+            | match("[0-9]{8}T[0-9]{6}Z$").string] | unique | length' \
+            <<< "${NONE_TAGS:-[]}")" 1
+          [ "${failures}" -eq 0 ]
+
   # The verify lane's release-file checks, end to end, on the fixture
   # commit that adds a valid release descriptor: the same commit and
   # registries as merge-dry-run above, so verify reads the file
@@ -1545,6 +1645,36 @@ jobs:
           persist-credentials: false
       - name: 'Test registry validation wiring'
         run: bash tests/test_registry_wiring.sh
+
+  # The merge lane's tag methods (#109): the input validation, the
+  # version.properties rule and the publish step pushing what
+  # docker-tags-action returns. The action's own suite tests the tag
+  # rules; merge-tag-methods runs the lane end to end.
+  tag-method-wiring:
+    name: 'Tag method wiring'
+    permissions:
+      contents: read
+    runs-on: 'ubuntu-latest'
+    timeout-minutes: 5
+    steps:
+      # yamllint disable-line rule:line-length
+      - uses: lfreleng-actions/harden-runner-block-action@65ff87957e1cac2de3203a85dbb07c31810321cb  # v0.16.4
+        with:
+          config: '@6e6cab073a93c0d58e4e8846d44e1cbddbac975b'  # v0.21.0
+      - name: 'Harden runner (block)'
+        # yamllint disable-line rule:line-length
+        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c  # v2.23.0
+        with:
+          egress-policy: 'block'
+          allowed-endpoints: >
+            ${{ env.CONNECTION_ALLOW_LIST }}
+      - name: 'Checkout repository'
+        # yamllint disable-line rule:line-length
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - name: 'Test tag method wiring'
+        run: bash tests/test_tag_method_wiring.sh
 
   # The lanes' source checkout (#127): every job that checks out
   # source does so in one checkout-gerrit-change-action step at the
