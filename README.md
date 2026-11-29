@@ -136,7 +136,10 @@ The legacy result for Nexus 3 predates the bundle format: Nexus
 different shape, a subject-bearing manifest with an
 `application/vnd.oci.empty.v1+json` config and a fallback image
 index. No test has yet shown whether Nexus 3 accepts it under
-strict validation; #114 tracks that test. The lane option that
+strict validation; #114 tracks that test, and
+`.github/workflows/nexus-signature-probe.yaml` runs it on demand
+against a Nexus 3 container, recording each format's result in its
+step summary. The lane option that
 issue also called for has since landed: `signature_format` selects
 the legacy format, so a Nexus caller need not wait on the result.
 No test has yet pushed a cosign v3 bundle to Docker Hub either,
