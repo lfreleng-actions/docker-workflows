@@ -42,9 +42,13 @@ paths:
       # documents for reusable-workflow outputs; actionlint 1.7.12
       # types the 'jobs' context as outputs alone and rejects it. The
       # pattern names that one diagnostic, so a mistyped job id still
-      # fails. Remove it once actionlint learns the property.
+      # fails. Remove it once actionlint learns the property. The
+      # second line is the same diagnostic for snapshot-publish, whose
+      # 'snapshot_tags' job output changes the type actionlint prints.
       # yamllint disable-line rule:line-length
       - 'property "result" is not defined in object type \{outputs: \{\}\}'
+      # yamllint disable-line rule:line-length
+      - 'property "result" is not defined in object type \{outputs: \{snapshot_tags: string\}\}'
   examples/{merge,build-test-release}/*.yaml:
     ignore:
       # The same 'queue' key in the merge and release caller examples,

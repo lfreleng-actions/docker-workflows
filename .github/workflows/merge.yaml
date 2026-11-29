@@ -14,9 +14,9 @@
 #     | resolve-version | check-release }
 #   docker-metadata -> { dockerfile-lint | build }
 #   build -> { tests | sbom -> grype }
-#   { resolve-version | dockerfile-lint | tests | sbom | grype }
-#     -> snapshot-publish
 #   check-release -> release-publish (registry-side crane promotion)
+#   { resolve-version | dockerfile-lint | tests | sbom | grype
+#     | release-publish } -> snapshot-publish
 #
 # Gate, then stage: the lint, test, SBOM and Grype jobs mirror
 # build-test.yaml's. hadolint lints the Dockerfiles the build
@@ -34,6 +34,11 @@
 #   X.Y-STAGING-latest       (rolling staging)
 #   X.Y.Z-<ts>Z              (immutable, promotable tag; the tag
 #                             container release files reference)
+# tag_method adds the global-jjb gerrit-docker-merge tag ('latest',
+# the stream name or each image's container-tag.yaml tag) in front
+# of that set, and with a method version.properties is optional: with
+# no version the method's tag is the only one. docker-tags-action
+# computes the tags; no tag is computed in workflow shell.
 #
 # Release promotion is registry-side: the merged
 # releases/<version>-container.yaml (or a .releases/ file) names
@@ -323,6 +328,29 @@ on:
         type: string
         default: ''
 
+      # --- Snapshot tags ---
+      tag_method:
+        description: >-
+          global-jjb container-tag-method: '' (the default: the LF tag
+          set from version.properties alone), 'latest' (stage
+          'latest'), 'stream' (stage tag_stream) or 'yaml-file' (stage
+          the 'tag' key of the container-tag.yaml in each image's
+          context). With a method, version.properties becomes
+          optional: when it holds a version, each image also gets the
+          LF tag set; when it does not, the method's tag alone.
+          git-describe is not supported.
+        required: false
+        type: string
+        default: ''
+      tag_stream:
+        description: >-
+          Stream name staged as the tag under tag_method 'stream'
+          (the Jenkins job's stream, e.g. 'master' or 'london'); a
+          valid Docker tag. Required with 'stream'.
+        required: false
+        type: string
+        default: ''
+
       # --- Registry publishing ---
       snapshot_registry:
         description: >-
@@ -516,6 +544,12 @@ on:
           Result of the Publish Snapshot job; skipped when a gate did
           not pass
         value: ${{ jobs.snapshot-publish.result }}
+      snapshot_tags:
+        description: >-
+          JSON array of every <registry>/<path>:<tag> reference the
+          Publish Snapshot job pushed, or under dry_run would have
+          pushed; empty when it pushed nothing
+        value: ${{ jobs.snapshot-publish.outputs.snapshot_tags }}
       release_publish_result:
         description: >-
           Result of the Promote Release job; skipped when the change
@@ -624,6 +658,41 @@ jobs:
               ;;
           esac
           echo "latest_policy: ${LATEST_POLICY} ✅"
+
+      # docker-tags-action holds the tag rules and refuses the same
+      # values, but only in snapshot-publish, after the build and
+      # every gate; refuse them here instead, before anything builds.
+      # tests/test_tag_method_wiring.sh runs this script.
+      - name: 'Validate tag method inputs'
+        id: tag-method
+        shell: bash
+        env:
+          TAG_METHOD: ${{ inputs.tag_method }}
+          TAG_STREAM: ${{ inputs.tag_stream }}
+        run: |
+          # One of the four methods; a stream name with 'stream'
+          docker_tag='^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$'
+          case "${TAG_METHOD}" in
+            ''|latest|yaml-file) ;;
+            stream)
+              if [ -z "${TAG_STREAM}" ]; then
+                echo "::error::tag_method 'stream' requires tag_stream"
+                exit 1
+              fi
+              if [[ ! "${TAG_STREAM}" =~ ${docker_tag} ]]; then
+                echo "::error::tag_stream is not a valid Docker tag:" \
+                  "$(printf '%s' "${TAG_STREAM}" | tr -d '\r\n')"
+                exit 1
+              fi
+              ;;
+            *)
+              echo "::error::Invalid tag_method" \
+                "'$(printf '%s' "${TAG_METHOD}" | tr -d '\r\n')'" \
+                "(expected '', latest, stream or yaml-file)"
+              exit 1
+              ;;
+          esac
+          echo "tag_method: '${TAG_METHOD}' ✅"
 
       - name: 'Require Gerrit project, branch and URL'
         if: inputs.gerrit_refspec != ''
@@ -936,6 +1005,10 @@ jobs:
           # error: the build job enumerates what the command created
           build_command: ${{ inputs.build_command }}
           build_command_images: ${{ inputs.build_command_images }}
+          # tag_method yaml-file stages each image's container-tag.yaml
+          # tag, which discovery reads and validates into images_json
+          # yamllint disable-line rule:line-length
+          tag_files: ${{ inputs.tag_method == 'yaml-file' && 'true' || 'false' }}
 
       - name: 'Report an empty selection'
         if: steps.discover.outputs.selection_reason == 'none'
@@ -1002,9 +1075,9 @@ jobs:
 
       # version.properties (the Jenkins/global-jjb heritage version
       # source, present at the root of 110 LF project repositories)
-      # remains mandatory for the merge workflow. The
-      # build-metadata-action parses it (never sourcing it, and
-      # skipping Jenkins-era ${...} interpolated values), so no
+      # remains mandatory for the merge workflow unless tag_method is
+      # set. The build-metadata-action parses it (never sourcing it,
+      # and skipping Jenkins-era ${...} interpolated values), so no
       # version extraction logic lives in workflow shell code.
       - name: 'Gather version metadata'
         id: build-metadata
@@ -1014,18 +1087,29 @@ jobs:
           path_prefix: ${{ inputs.path_prefix }}
           artifact_upload: 'false'
 
+      # tests/test_tag_method_wiring.sh runs this script.
       - name: 'Require version.properties version'
+        id: require-version
         env:
           # yamllint disable-line rule:line-length
           PROPS_VERSION: ${{ steps.build-metadata.outputs.version_properties_version }}
+          TAG_METHOD: ${{ inputs.tag_method }}
         shell: bash
         run: |
           # Fail fast unless version.properties supplied a full X.Y.Z
-          # numeric version: the merge workflow requires one, and the
-          # guard keeps malformed content out of downstream jobs
+          # numeric version: with no tag_method the merge workflow
+          # requires one, and the guard keeps malformed content out of
+          # downstream jobs. A tag method stages its own tag, so there
+          # the version, and with it the LF tag set, is optional.
           if [ -z "${PROPS_VERSION}" ]; then
+            if [ -n "${TAG_METHOD}" ]; then
+              echo "No version.properties version: tag_method" \
+                "'${TAG_METHOD}' stages its own tag alone"
+              exit 0
+            fi
             echo "::error::No version resolved from" \
-              "version.properties; the merge workflow requires one"
+              "version.properties; the merge workflow requires one" \
+              "unless tag_method is set"
             exit 1
           fi
           if [[ ! "${PROPS_VERSION}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
@@ -2019,6 +2103,16 @@ jobs:
     # every job downstream of it unless that job sets its own
     # status check, which is how disabled audits once stranded
     # build-test-release.yaml's promotion (#90).
+    #
+    # Promotion copies whatever the staged tags point at, and this job
+    # rewrites mutable ones ('latest', a stream name, a file's tag, the
+    # rolling LF tags). It therefore waits for this run's
+    # release-publish, so a release-file merge promotes the images
+    # staged before it rather than ones it rebuilt, and shares the
+    # promotion group, so no run on another branch rewrites a tag while
+    # any promotion of the repository reads it. Only the order
+    # matters: release-publish's result does not gate staging, and the
+    # 'if' below leaves it out.
     needs:
       - 'gerrit-validate'
       - 'resolve-version'
@@ -2028,8 +2122,17 @@ jobs:
       - 'dockerfile-lint'
       - 'sbom'
       - 'grype'
+      - 'release-publish'
     # yamllint disable-line rule:line-length
     if: ${{ !cancelled() && needs.resolve-version.result == 'success' && needs.build.result == 'success' && needs.tests.result == 'success' && (needs.dockerfile-lint.result == 'success' || (needs.dockerfile-lint.result == 'skipped' && !inputs.lint_enabled)) && (needs.sbom.result == 'success' || (needs.sbom.result == 'skipped' && !inputs.sbom_enabled)) && (needs.grype.result == 'success' || (needs.grype.result == 'skipped' && (!inputs.grype_enabled || !inputs.sbom_enabled))) }}
+    outputs:
+      # Every reference pushed, or under dry_run that would have been
+      snapshot_tags: ${{ steps.publish.outputs.snapshot_tags }}
+    concurrency:
+      # yamllint disable-line rule:line-length
+      group: ${{ inputs.dry_run && format('docker-release-promote-dry-run-{0}-{1}', github.run_id, github.run_attempt) || format('docker-release-promote-{0}', inputs.repository || github.repository) }}
+      cancel-in-progress: false
+      queue: max
     permissions:
       contents: read
     timeout-minutes: 15
@@ -2180,25 +2283,47 @@ jobs:
           username: ${{ steps.publish-params.outputs.registry_user }}
           password: ${{ steps.load-credential.outputs.credential }}
 
+      # docker-tags-action holds the tag rules: the tag_method's tag
+      # (global-jjb container-tag-method), then the LF snapshot/staging
+      # set when a version resolved, with one shared timestamp per
+      # run. It computes and validates only; the next step pushes
+      # what it returns. images_json carries each image's
+      # container-tag.yaml tag when tag_method is yaml-file.
+      - name: 'Compute snapshot tags'
+        id: tags
+        # yamllint disable-line rule:line-length
+        if: steps.creds.outputs.available == 'true' || inputs.dry_run
+        # yamllint disable-line rule:line-length
+        uses: lfreleng-actions/docker-tags-action@d972c9d57f334ddad939861cc72f1a4419cc3283  # v0.0.1
+        with:
+          images: ${{ needs.docker-metadata.outputs.images_json }}
+          tag_method: ${{ inputs.tag_method }}
+          stream: ${{ inputs.tag_stream }}
+          version: ${{ needs.resolve-version.outputs.version }}
+          # The publish step's summary lists every reference
+          summary: 'false'
+
       # Snapshot publishes skip release-grade signing/provenance by
       # design: the LF Nexus 3 registries lack dependable OCI
       # referrer/attestation support (docs/BRIEF.md section 5.4), and
       # snapshot tags are transient.
       - name: 'Publish snapshot/staging tags'
+        id: publish
         # yamllint disable-line rule:line-length
         if: steps.creds.outputs.available == 'true' || inputs.dry_run
         shell: bash
         env:
           IMAGES: ${{ needs.build.outputs.images }}
-          VERSION: ${{ needs.resolve-version.outputs.version }}
+          TAGS_JSON: ${{ steps.tags.outputs.tags_json }}
+          COMMON_TAGS: ${{ steps.tags.outputs.common_tags }}
           SNAPSHOT_REGISTRY: ${{ inputs.snapshot_registry }}
           IMAGE_NAMESPACE: ${{ needs.gerrit-validate.outputs.namespace }}
           DRY_RUN: ${{ inputs.dry_run }}
         run: |
-          # Retag the built images with the LF snapshot/staging tag
-          # set and push each to the snapshot registry. One timestamp
-          # per run: every image in a merge shares the promotable tag,
-          # which is what container release files reference.
+          # Retag the built images with the tags docker-tags-action
+          # computed and push each to the snapshot registry. An image
+          # takes its own entry in TAGS_JSON; one with none, which a
+          # build_command produced, takes COMMON_TAGS.
           shopt -s nullglob
           archives=(/tmp/docker-archives/*.tar)
           if [ "${#archives[@]}" -eq 0 ]; then
@@ -2208,9 +2333,7 @@ jobs:
           for archive in "${archives[@]}"; do
             docker load -i "${archive}"
           done
-          timestamp=$(date -u '+%Y%m%dT%H%M%SZ')
-          major_minor="${VERSION%.*}"
-          declare -a pushed=() sources=() names=()
+          declare -a pushed=() sources=() names=() tag_lists=()
           declare -A seen_names=()
           # A registry's own path counts towards the 255-character
           # repository limit; its host does not.
@@ -2266,15 +2389,28 @@ jobs:
                 "exceeds 255 characters"
               exit 1
             fi
+            # tags_json names an image without the namespace
+            key="${repo}"
+            if [[ -n "${IMAGE_NAMESPACE}" &&
+              "${key}" == "${IMAGE_NAMESPACE}/"* ]]; then
+              key="${key#"${IMAGE_NAMESPACE}/"}"
+            fi
+            tags=$(jq -c --arg name "${key}" \
+              --argjson common "${COMMON_TAGS:-[]}" \
+              '(map(select(.name == $name)) | first | .tags) // $common' \
+              <<< "${TAGS_JSON:-[]}")
+            if [ "$(jq 'length' <<< "${tags}")" -eq 0 ]; then
+              echo "::error::No tags for image '${name}': it has no" \
+                "entry of its own and no tag applies to every image"
+              exit 1
+            fi
             sources+=("${local_tag}")
             names+=("${name}")
+            tag_lists+=("${tags}")
           done < <(jq -r '.[]' <<< "${IMAGES}")
           for i in "${!names[@]}"; do
             target="${SNAPSHOT_REGISTRY}/${names[i]}"
-            for tag in \
-              "${VERSION}-SNAPSHOT-latest" \
-              "${major_minor}-STAGING-latest" \
-              "${VERSION}-${timestamp}"; do
+            while IFS= read -r tag; do
               docker tag "${sources[i]}" "${target}:${tag}"
               if [ "${DRY_RUN}" = 'true' ]; then
                 echo "Dry run: would push ${target}:${tag}"
@@ -2284,8 +2420,10 @@ jobs:
                 echo "::endgroup::"
               fi
               pushed+=("${target}:${tag}")
-            done
+            done < <(jq -r '.[]' <<< "${tag_lists[i]}")
           done
+          echo "snapshot_tags=$(jq -cn '$ARGS.positional' \
+            --args "${pushed[@]}")" >> "$GITHUB_OUTPUT"
           {
             echo "## Snapshot Publish"
             echo ""
