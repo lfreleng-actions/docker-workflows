@@ -1,0 +1,167 @@
+---
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: 2026 The Linux Foundation
+
+# Probes what a Nexus 3 Docker hosted repository does with cosign
+# signatures (#114): the Sigstore bundle cosign v3 writes by default,
+# and the legacy sha256-<hex>.sig image signature_format: legacy
+# selects. tests/nexus_signature_probe.sh does the work: it starts
+# Nexus, creates one repository with strictContentTypeValidation on
+# and one with it off, reading each back, signs a single-platform
+# image and a manifest list in each format with a key pair generated
+# in the job, and verifies each with every cosign installed here.
+#
+# The results land in the step summary and, as JSON, in the run's
+# artefact, with each case's full cosign output under logs/. A
+# registry refusing a signature, or a verifier failing, is a result:
+# the job fails only when the probe itself breaks, which includes a
+# repository that does not report the strictContentTypeValidation it
+# was created with, a registry that stops answering and a signing
+# failure other than the registry rejecting the signature's content (a
+# server, auth or read error, say), or a failed read of the tags and
+# manifests the registry then holds, the bundle's referrer included.
+# The self-test job checks those paths against a fake cosign and a
+# fake registry before Nexus starts.
+#
+# Nexus takes minutes to start, so this is a workflow of its own
+# rather than a job in testing.yaml. It runs on demand, and on pull
+# requests that change the probe.
+name: 'Nexus 3 Signature Probe 🔏'
+
+# yamllint disable-line rule:truthy
+on:
+  workflow_dispatch:
+    inputs:
+      nexus_tag:
+        description: >-
+          Tag of the sonatype/nexus3 image to probe. Empty probes the
+          default version.
+        required: false
+        default: ''
+        type: string
+  pull_request:
+    types: [opened, reopened, synchronize]
+    branches:
+      - main
+      - master
+    paths:
+      - '.github/workflows/nexus-signature-probe.yaml'
+      - 'tests/nexus_signature_probe.sh'
+      - 'tests/test_nexus_signature_probe.sh'
+
+concurrency:
+  group: "${{ github.workflow }}-${{ github.ref }}"
+  cancel-in-progress: true
+
+permissions: {}
+
+jobs:
+  self-test:
+    name: 'Self-test the probe'
+    permissions:
+      contents: read
+    runs-on: 'ubuntu-latest'
+    timeout-minutes: 5
+    steps:
+      # yamllint disable-line rule:line-length
+      - uses: lfreleng-actions/harden-runner-block-action@65ff87957e1cac2de3203a85dbb07c31810321cb  # v0.16.4
+        with:
+          config: '@6e6cab073a93c0d58e4e8846d44e1cbddbac975b'  # v0.21.0
+      - name: 'Harden runner (block)'
+        # yamllint disable-line rule:line-length
+        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c  # v2.23.0
+        with:
+          egress-policy: 'block'
+          allowed-endpoints: >
+            ${{ env.CONNECTION_ALLOW_LIST }}
+      - name: 'Checkout repository'
+        # yamllint disable-line rule:line-length
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - name: 'Test how the probe records signing failures'
+        run: bash tests/test_nexus_signature_probe.sh
+
+  probe:
+    name: 'Probe Nexus 3 cosign signatures'
+    needs: self-test
+    permissions:
+      contents: read
+    runs-on: 'ubuntu-latest'
+    timeout-minutes: 45
+    steps:
+      # Beyond the shared list: Docker Hub for the Nexus image, GitHub
+      # releases and raw content for the cosign installs, and the
+      # Sigstore TUF repository, which cosign v3 reads for its trusted
+      # root.
+      # yamllint disable-line rule:line-length
+      - uses: lfreleng-actions/harden-runner-block-action@65ff87957e1cac2de3203a85dbb07c31810321cb  # v0.16.4
+        with:
+          config: '@6e6cab073a93c0d58e4e8846d44e1cbddbac975b'  # v0.21.0
+          extra_endpoints: >-
+            registry-1.docker.io:443
+            auth.docker.io:443
+            production.cloudflare.docker.com:443
+            github.com:443
+            objects.githubusercontent.com:443
+            release-assets.githubusercontent.com:443
+            raw.githubusercontent.com:443
+            tuf-repo-cdn.sigstore.dev:443
+      - name: 'Harden runner (block)'
+        # yamllint disable-line rule:line-length
+        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c  # v2.23.0
+        with:
+          egress-policy: 'block'
+          allowed-endpoints: >
+            ${{ env.CONNECTION_ALLOW_LIST }}
+      - name: 'Checkout repository'
+        # yamllint disable-line rule:line-length
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+
+      # The release lane's pin and cosign release, so the probe signs
+      # exactly as the lane does. The installer verifies each binary.
+      - name: 'Install cosign v3 (signer)'
+        # yamllint disable-line rule:line-length
+        uses: sigstore/cosign-installer@756fe2d284c7292c4e9b62c8a28f1e5629c59532  # v4.1.3
+        with:
+          cosign-release: 'v3.0.6'
+          install-dir: '${{ runner.temp }}/cosign-v3'
+      # Older verifiers. v2.6 reads bundles only when told to; v2.2.4
+      # cannot read them, the negative case. Either install failing
+      # leaves that verifier out of the results, marked not installed.
+      - name: 'Install cosign v2.6 (verifier)'
+        continue-on-error: true
+        # yamllint disable-line rule:line-length
+        uses: sigstore/cosign-installer@756fe2d284c7292c4e9b62c8a28f1e5629c59532  # v4.1.3
+        with:
+          cosign-release: 'v2.6.0'
+          install-dir: '${{ runner.temp }}/cosign-v2.6'
+      - name: 'Install cosign v2.2.4 (verifier)'
+        continue-on-error: true
+        # yamllint disable-line rule:line-length
+        uses: sigstore/cosign-installer@756fe2d284c7292c4e9b62c8a28f1e5629c59532  # v4.1.3
+        with:
+          cosign-release: 'v2.2.4'
+          install-dir: '${{ runner.temp }}/cosign-v2-old'
+
+      - name: 'Probe Nexus 3'
+        env:
+          # 3.95.1 is the version the legacy result was recorded on
+          NEXUS_IMAGE: "sonatype/nexus3:${{ inputs.nexus_tag || '3.95.1' }}"
+          COSIGN_V3: '${{ runner.temp }}/cosign-v3/cosign'
+          COSIGN_V2_6: '${{ runner.temp }}/cosign-v2.6/cosign'
+          COSIGN_V2_OLD: '${{ runner.temp }}/cosign-v2-old/cosign'
+          RESULTS_DIR: '${{ runner.temp }}/nexus-signature-probe'
+        run: bash tests/nexus_signature_probe.sh
+
+      - name: 'Upload probe results'
+        if: always()
+        # yamllint disable-line rule:line-length
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: 'nexus-signature-probe'
+          path: '${{ runner.temp }}/nexus-signature-probe'
+          retention-days: 30
+          if-no-files-found: 'warn'
