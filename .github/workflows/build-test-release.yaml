@@ -1934,7 +1934,7 @@ jobs:
         # true: this lane has no permit-fail hatch, so a release that
         # built nothing must stop here.
         # yamllint disable-line rule:line-length
-        uses: lfreleng-actions/docker-save-images-action@b0d9fa6318d0ff08779b0487749fc784fa073969  # v0.2.2
+        uses: lfreleng-actions/docker-save-images-action@bcf3df3bbce43b347b2a968934016683fe794f99  # v0.2.4
         with:
           docker-artifacts-to-save: ${{ steps.build.outputs.images_list }}
           mode: 'per-image'
