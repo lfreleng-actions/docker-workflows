@@ -2051,7 +2051,7 @@ jobs:
       - name: 'Install cosign'
         if: inputs.sigstore_sign
         # yamllint disable-line rule:line-length
-        uses: sigstore/cosign-installer@756fe2d284c7292c4e9b62c8a28f1e5629c59532  # v4.1.3
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab  # v4.1.4
         with:
           # Pinned rather than left to the installer's default, which
           # moves with installer releases and could change the stored
