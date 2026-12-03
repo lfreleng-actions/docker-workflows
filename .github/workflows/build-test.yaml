@@ -1221,7 +1221,7 @@ jobs:
         id: changes
         if: inputs.select_changed
         # yamllint disable-line rule:line-length
-        uses: lfreleng-actions/dependency-change-action@9eb559c7768513c551f9649400a27fae257c9f17  # v0.3.0
+        uses: lfreleng-actions/dependency-change-action@d08f966fa8baeb8a4a7589ad4b74824861ffe6a5  # v0.4.0
         with:
           ecosystems: 'docker'
           gerrit-refspec: ${{ inputs.gerrit_refspec }}
