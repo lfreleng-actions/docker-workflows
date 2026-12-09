@@ -920,7 +920,7 @@ jobs:
       - name: 'Verify pushed tag'
         id: 'tag-validate'
         # yamllint disable-line rule:line-length
-        uses: lfreleng-actions/tag-validate-action@002348a258210065febb917602577a9f7664401f  # v1.1.14
+        uses: lfreleng-actions/tag-validate-action@1a6e6001c79f2a014401984f3fad50251215b355  # v1.3.0
         with:
           # A tag push leaves tag_location empty and the action infers
           # the tag from GITHUB_REF. A dry run has no such context, so
