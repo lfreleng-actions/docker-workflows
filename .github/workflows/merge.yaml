@@ -978,7 +978,7 @@ jobs:
       - name: 'Discover images'
         id: discover
         # yamllint disable-line rule:line-length
-        uses: lfreleng-actions/docker-build-matrix-action@a55930764f877caed3c970c64f080a106837aac9  # v0.2.1
+        uses: lfreleng-actions/docker-build-matrix-action@b284c09dff8c0bd4f2e309a42184b268fc2aff46  # v0.3.0
         with:
           path_prefix: ${{ inputs.path_prefix }}
           images: ${{ inputs.images }}
