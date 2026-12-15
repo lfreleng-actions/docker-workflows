@@ -1391,9 +1391,10 @@ selection and run otherwise.
 changed-paths step ahead of discovery, the checkout depth, the
 `changed_files` mapping, the report step on resolved and unresolved
 diffs, the empty-selection skip, both lanes' selection outputs, its
-absence from the release lane, both actions' pins by agreement and
-version floor, the resolved calls' wiring, and the oracle on fixed
-diffs. A further
+absence from the release lane, the resolved calls' wiring, and the
+oracle on fixed diffs. `.github/pin-policy.yaml` holds the oldest
+release of each action these lanes accept, which the
+`gha-pin-policy` hook enforces. A further
 call checks out the monorepo commit
 that adds a release descriptor, with the release registries set, and
 a follow-on job requires the lane to report that file detected.

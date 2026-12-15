@@ -11,9 +11,9 @@
 # '[]'. The report step, extracted and run as GitHub runs a
 # 'shell: bash' step, records whether the diff resolved and emits the
 # notice when it did not. An empty selection skips the build job. The
-# release lane builds every image, so it has none of this. Both
-# actions keep one full commit pin per action across the lanes, with
-# a version comment no older than the release the wiring needs.
+# release lane builds every image, so it has none of this. The
+# minimum release of each action the wiring needs is in
+# .github/pin-policy.yaml, which the gha-pin-policy hook enforces.
 # tests/test_image_select.sh covers the conflicting-input checks and
 # allow_empty; the selection logic itself is tested in
 # docker-build-matrix-action. Both lanes export selection_reason and
@@ -48,51 +48,7 @@ check() {
 }
 
 matrix_action='lfreleng-actions/docker-build-matrix-action'
-# Oldest release with changed_files, select_dependents, allow_empty
-# and selection_reason
-matrix_floor='0.2.0'
 change_action='lfreleng-actions/dependency-change-action'
-# Oldest release with the changed-paths output
-change_floor='0.3.0'
-
-# action_pin_of ACTION FLOOR FILE...: print the shared commit, or
-# report the breaches. Each file must call ACTION, every call on a
-# uses: line with a full commit SHA and a '# vX.Y.Z' comment, all
-# calls on one pin, no older than FLOOR.
-action_pin_of() {
-  local action=$1 floor=$2
-  shift 2
-  local file entry line found pin='' version='' form errors=()
-  form="^[[:space:]]*(-[[:space:]]+)?uses:[[:space:]]+${action}@([0-9a-f]{40})[[:space:]]+#[[:space:]]+v([0-9]+\.[0-9]+\.[0-9]+)\$"
-  for file in "$@"; do
-    found=0
-    while IFS= read -r entry; do
-      found=1
-      line=${entry#*:}
-      if [[ ! "${line}" =~ ${form} ]]; then
-        errors+=("${file##*/}:${entry%%:*}: not a full commit SHA with its '# vX.Y.Z' comment")
-      elif [ -z "${pin}" ]; then
-        pin=${BASH_REMATCH[2]}
-        version=${BASH_REMATCH[3]}
-      elif [ "${BASH_REMATCH[2]} ${BASH_REMATCH[3]}" != \
-        "${pin} ${version}" ]; then
-        errors+=("${file##*/}:${entry%%:*}: pins ${BASH_REMATCH[2]} (v${BASH_REMATCH[3]}), but another call pins ${pin} (v${version})")
-      fi
-    done < <(grep -nE "uses:[[:space:]]*['\"]?${action}@" "${file}" || true)
-    if [ "${found}" -eq 0 ]; then
-      errors+=("${file##*/}: never calls ${action}")
-    fi
-  done
-  if [ -n "${version}" ] && [ "$(printf '%s\n' "${floor}" "${version}" \
-    | sort -V | head -n 1)" != "${floor}" ]; then
-    errors+=("the pin names v${version}, older than v${floor}")
-  fi
-  if [ "${#errors[@]}" -ne 0 ]; then
-    printf '%s\n' "${errors[@]}"
-    return 1
-  fi
-  echo "${pin}"
-}
 
 # yaml_calls ACTION FILE: the calls YAML sees, whatever their form
 yaml_calls() {
@@ -224,33 +180,19 @@ check 'build-test-release: discovery takes no changed_files' \
   "$(yq -r '.jobs."docker-metadata".steps[] | select(.id == "discover")
     | .with.changed_files' "${release}")" null
 
-# --- Pins, by agreement and floor, never by value ---------------------
+# --- The actions' calls ---------------------------------------------
+
+for workflow in "${workflows}/build-test.yaml" "${workflows}/merge.yaml" \
+  "${release}"; do
+  check "${workflow##*/}: discovery runs ${matrix_action}" \
+    "$(yq -r '.jobs."docker-metadata".steps[] | select(.id == "discover")
+      | .uses' "${workflow}" | cut -d@ -f1)" "${matrix_action}"
+done
 
 lanes=("${workflows}/build-test.yaml" "${workflows}/merge.yaml")
 check "the verify and merge lanes call ${change_action} once each" \
   "$(yaml_calls "${change_action}" "${lanes[0]}") $(yaml_calls \
     "${change_action}" "${lanes[1]}")" '1 1'
-for action_floor in "${matrix_action} ${matrix_floor} 3" \
-  "${change_action} ${change_floor} 2"; do
-  read -r action floor count <<< "${action_floor}"
-  files=("${lanes[@]}")
-  if [ "${count}" -eq 3 ]; then
-    files+=("${release}")
-  fi
-  # The textual scan must see every call YAML sees
-  for file in "${files[@]}"; do
-    check "${file##*/}: every ${action} call is on a uses line" \
-      "$(grep -cE "uses:[[:space:]]*['\"]?${action}@" "${file}" || true)" \
-      "$(yaml_calls "${action}" "${file}")"
-  done
-  if pin=$(action_pin_of "${action}" "${floor}" "${files[@]}"); then
-    echo "ok: the lanes share one ${action} pin, v${floor} or later"
-  else
-    echo "FAIL: the ${action} pins:"
-    printf '  %s\n' "${pin}"
-    failures=$((failures + 1))
-  fi
-done
 
 # --- The self-test -----------------------------------------------------
 
