@@ -1,0 +1,15 @@
+---
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: 2026 The Linux Foundation
+
+# Oldest release of each action that this repository's workflows rely
+# on, enforced by gha-workflow-linter's gha-pin-policy hook.
+minimums:
+  # changed_files, select_dependents, allow_empty and selection_reason
+  lfreleng-actions/docker-build-matrix-action: v0.2.0
+  # the changed-paths output
+  lfreleng-actions/dependency-change-action: v0.3.0
+  # validate-only mode, escaped log values, retried install
+  lfreleng-actions/grype-scan-action: v0.6.2
+  # the dependency_* detection inputs
+  lfreleng-actions/repository-metadata-action: v0.5.4

@@ -9,8 +9,7 @@
 #   defaults and pass each to grype-scan-action; the verify lane alone
 #   takes grype_gate_when and grype_dependency_ecosystems, and alone
 #   forwards a dependency change verdict, since a release always gates;
-# - every grype-scan-action call shares a full commit pin with a
-#   version comment at or above the floor; the gerrit-validate step
+# - each lane calls grype-scan-action twice; the gerrit-validate step
 #   calls that action in validate-only mode, with validate-only the
 #   string 'true' and, for every input the scan
 #   passes as one grype_* input of the lane, the same expression and
@@ -24,11 +23,8 @@
 #   unstarted; and the testing.yaml job that runs the validator with
 #   build-test's defaults and a bad gate-when and requires the
 #   rejection;
-# - the verify lane's wiring: repository-metadata-action pinned at one
-#   and the same full commit SHA, with a version comment no older than
-#   the floor its inputs need, in every workflow that calls it, and
-#   each breach of that rule, made on copies of the workflows, failing
-#   it; in build-test.yaml its
+# - the verify lane's wiring: every lane's repository-metadata job
+#   calling repository-metadata-action; in build-test.yaml its
 #   metadata step running the detection behind the
 #   dependencies-changed gate, after the scope step and a checkout of
 #   depth 2 or more, and exporting dependencies_changed as a job
@@ -70,6 +66,8 @@
 #   under the fixture and one directly in each ancestor directory,
 #   and neither reads a sibling's.
 # The action's own suite covers the rest of what it detects.
+# Pins and their minimum versions are .github/pin-policy.yaml's,
+# which the gha-pin-policy hook enforces.
 #
 # Usage: bash tests/test_dependency_change.sh
 # REPOSITORY_METADATA_ACTION_DIR and DEPENDENCY_CHANGE_ACTION_DIR may
@@ -207,142 +205,28 @@ check 'build-test-release: no grype_dependency_patterns input' \
 # --- gerrit-validate: the Grype inputs, validated through the action -------
 
 grype_action='lfreleng-actions/grype-scan-action'
-# Oldest release tested with the validators' validate-only inputs.
-grype_floor='0.6.2'
 validator_name='Validate Grype inputs'
 testing="${workflows}/testing.yaml"
 lanes=(build-test build-test-release merge)
-lane_files=()
+grype_files=()
 
-# Each workflow as JSON for wiring checks, and as YAML for pin comments.
+# Each workflow as JSON for wiring checks.
 for lane in "${lanes[@]}"; do
-  lane_files+=("${workflows}/${lane}.yaml")
+  grype_files+=("${workflows}/${lane}.yaml")
 done
-grype_files=("${lane_files[@]}" "${testing}")
+grype_files+=("${testing}")
 for workflow in "${grype_files[@]}"; do
   file=${workflow##*/}
   yq -r 'tojson' "${workflow}" > "${work}/${file%.yaml}.json"
 done
 
-action_use_pattern() {
-  printf '%s\n' "^[[:space:]]*(-[[:space:]]+)?uses:[[:space:]]*['\"]?$1@"
-}
-
-# action_pin_of ACTION FLOOR FILE...: print the shared commit, or
-# report the breaches and all call sites. Each file must call ACTION.
-action_pin_of() {
-  local action=$1 floor=$2
-  shift 2
-  local file entry line found pin='' version=''
-  local call form sites=() errors=()
-  call=$(action_use_pattern "${action}")
-  form="^[[:space:]]*(-[[:space:]]+)?uses:[[:space:]]+${action}@([0-9a-f]{40})[[:space:]]+#[[:space:]]+v([0-9]+\.[0-9]+\.[0-9]+)\$"
-  for file in "$@"; do
-    found=0
-    while IFS= read -r entry; do
-      found=1
-      line=${entry#*:}
-      sites+=("${file##*/}:${entry%%:*}: ${line#"${line%%[![:space:]]*}"}")
-      if [[ ! "${line}" =~ ${form} ]]; then
-        errors+=("${file##*/}:${entry%%:*}: not a full commit SHA with its '# vX.Y.Z' comment")
-      elif [ -z "${pin}" ]; then
-        pin=${BASH_REMATCH[2]}
-        version=${BASH_REMATCH[3]}
-      elif [ "${BASH_REMATCH[2]} ${BASH_REMATCH[3]}" != \
-        "${pin} ${version}" ]; then
-        errors+=("${file##*/}:${entry%%:*}: pins ${BASH_REMATCH[2]} (v${BASH_REMATCH[3]}), but another call pins ${pin} (v${version})")
-      fi
-    done < <(grep -nE "${call}" "${file}" || true)
-    if [ "${found}" -eq 0 ]; then
-      errors+=("${file##*/}: never calls ${action}")
-    fi
-  done
-  if [ -n "${version}" ] && [ "$(printf '%s\n' "${floor}" "${version}" \
-    | sort -V | head -n 1)" != "${floor}" ]; then
-    errors+=("the pin names v${version}, older than v${floor}")
-  fi
-  if [ "${#errors[@]}" -ne 0 ]; then
-    printf '%s\n' "${errors[@]}" 'Call sites:' "${sites[@]}"
-    return 1
-  fi
-  echo "${pin}"
-}
-
-# Compare the textual scan (which sees comments) with the actual YAML
-# calls, so a use written in another YAML form cannot go unchecked.
-grype_call=$(action_use_pattern "${grype_action}")
-for workflow in "${grype_files[@]}"; do
-  file=${workflow##*/}
-  call_count=$(jq -r --arg action "${grype_action}" \
-    '[.jobs[] | (.uses, .steps[]?.uses) | strings
-      | select(split("@")[0] == $action)] | length' \
-    "${work}/${file%.yaml}.json")
-  check "${file}: all Grype calls are on uses lines with their ref" \
-    "$(grep -cE "${grype_call}" "${workflow}" || true)" "${call_count}"
-  if [ "${workflow}" != "${testing}" ]; then
-    check "${file}: exactly two Grype calls" "${call_count}" 2
-  fi
+for lane in "${lanes[@]}"; do
+  check "${lane}.yaml: exactly two Grype calls" \
+    "$(jq -r --arg action "${grype_action}" \
+      '[.jobs[] | (.uses, .steps[]?.uses) | strings
+        | select(split("@")[0] == $action)] | length' \
+      "${work}/${lane}.json")" 2
 done
-if grype_pin=$(action_pin_of "${grype_action}" "${grype_floor}" \
-  "${grype_files[@]}"); then
-  echo "ok: the workflows share one ${grype_action} pin: ${grype_pin}"
-else
-  echo "FAIL: the ${grype_action} pins: ${grype_pin}"
-  failures=$((failures + 1))
-  grype_pin=''
-fi
-
-# Copy the real workflows and rewrite just the pin lines.
-grype_pin_case() {
-  local description=$1 expected=$2 rewrite=$3 only_file=${4:-}
-  local workflow file copy result copies=()
-  for workflow in "${grype_files[@]}"; do
-    file=${workflow##*/}
-    copy="${work}/grype-pins/${file}"
-    if [ -z "${only_file}" ] || [ "${file}" = "${only_file}" ]; then
-      sed -E "${rewrite}" "${workflow}" > "${copy}"
-    else
-      cp "${workflow}" "${copy}"
-    fi
-    copies+=("${copy}")
-  done
-  if result=$(action_pin_of "${grype_action}" "${grype_floor}" \
-    "${copies[@]}"); then
-    if [[ "${expected}" == fail:* ]]; then
-      result="unexpected success: ${result}"
-    fi
-  elif [[ "${expected}" == fail:* && "${result}" == *"${expected#fail:}"* ]]; then
-    result=${expected}
-  else
-    result="unexpected failure: ${result}"
-  fi
-  check "Grype pins: ${description}" "${result}" "${expected}"
-}
-
-mkdir -p "${work}/grype-pins"
-# Synthetic refs and below-floor version for these fixtures only.
-grype_bump_sha='0123456789abcdef0123456789abcdef01234567'
-if [ "${grype_bump_sha}" = "${grype_pin}" ]; then
-  grype_bump_sha="1${grype_bump_sha:1}"
-fi
-grype_ref_line="(uses: ${grype_action}@)[0-9a-f]{40}[[:space:]]+#[[:space:]]+v([0-9]+\.[0-9]+\.[0-9]+)\$"
-grype_current=$(sed -nE "s|.*${grype_ref_line}|\\2|p" "${verify}" | head -n 1)
-grype_major=${grype_current%%.*}
-grype_bump_version="$((10#${grype_major:-0} + 1)).0.0"
-grype_bump="s|${grype_ref_line}|\\1${grype_bump_sha}  # v${grype_bump_version}|"
-grype_pin_case 'a Dependabot bump passes' "${grype_bump_sha}" "${grype_bump}"
-grype_pin_case 'one call at a different SHA fails' 'fail:but another call pins' \
-  "s|${grype_ref_line}|\\1${grype_bump_sha}  # v\\2|" testing.yaml
-grype_pin_case 'a tag fails' 'fail:not a full commit SHA' \
-  "s|${grype_ref_line}|\\1v${grype_bump_version}  # v${grype_bump_version}|"
-grype_pin_case 'a branch fails' 'fail:not a full commit SHA' \
-  "s|${grype_ref_line}|\\1main  # v${grype_bump_version}|"
-grype_pin_case 'a short SHA fails' 'fail:not a full commit SHA' \
-  "s|${grype_ref_line}|\\1${grype_bump_sha:0:7}  # v${grype_bump_version}|"
-grype_pin_case 'a missing version comment fails' 'fail:not a full commit SHA' \
-  "s|${grype_ref_line}|\\1${grype_bump_sha}|"
-grype_pin_case 'a below-floor version fails' 'fail:older than' \
-  "s|${grype_ref_line}|\\1${grype_bump_sha}  # v0.0.0|"
 
 # The contract between the validator and the scan, as a jq program
 # over a workflow: it prints one line per breach and nothing when the
@@ -712,103 +596,16 @@ check 'testing: one step after the rejection reads its outcome and can fail' \
 # --- Wiring in the verify lane --------------------------------------------
 
 metadata_action='lfreleng-actions/repository-metadata-action'
-# The oldest repository-metadata-action release these lanes accept:
-# v0.5.4 is the oldest release the metadata step's dependency-change
-# inputs (dependency_change, dependency_ecosystems,
-# dependency_path_prefix and the scope patterns) were tested against
-# (#246). Raise it when the step comes to rely on a newer release.
-metadata_floor='0.5.4'
 gate_if="inputs.grype_enabled && inputs.grype_gate_when == 'dependencies-changed'"
 
-metadata_pin_of() {
-  action_pin_of "${metadata_action}" "${metadata_floor}" "$@"
-}
-
-# Every workflow that calls repository-metadata-action pins one and
-# the same commit, at or above the floor
-if metadata_pin=$(metadata_pin_of "${lane_files[@]}"); then
-  echo "ok: the workflows share one ${metadata_action} pin: ${metadata_pin}"
-else
-  echo "FAIL: the ${metadata_action} pins: ${metadata_pin}"
-  failures=$((failures + 1))
-  metadata_pin=''
-fi
 for lane in "${lanes[@]}"; do
-  check "${lane}: repository-metadata calls the action at the shared pin" \
+  check "${lane}: repository-metadata calls ${metadata_action}" \
     "$(step_field "${workflows}/${lane}.yaml" repository-metadata \
-      repo-metadata uses)" "${metadata_action}@${metadata_pin}"
+      repo-metadata uses | cut -d@ -f1)" "${metadata_action}"
 done
-
-# Each breach of the pin rule, made on copies of the workflows, fails
-# it; a bump that moves every call to one newer pin passes
-pins="${work}/pins"
-mkdir -p "${pins}"
-bumped_sha='0123456789abcdef0123456789abcdef01234567'
-# A release newer than the one the workflows pin today, so the cases
-# below stay a real bump and a real mismatch after any Dependabot bump
-current_version=$(grep -m 1 -oE \
-  "${metadata_action}@[0-9a-f]{40}[[:space:]]+# v[0-9]+\.[0-9]+\.[0-9]+" \
-  "${lane_files[0]}" | sed -E 's/.*# v//' || true)
-current_version=${current_version:-${metadata_floor}}
-IFS=. read -r major minor _ <<< "${current_version}"
-bumped_version="${major}.$((minor + 1)).0"
-check "pins: the bumped v${bumped_version} is newer than v${current_version}" \
-  "$(printf '%s\n' "${bumped_version}" "${current_version}" | sort -uV \
-    | paste -sd ' ' -)" "${current_version} ${bumped_version}"
-# pin_case DESCRIPTION EXPECTED SED [FILE]: apply SED to the copy of
-# FILE (every copy when FILE is empty) and expect metadata_pin_of to
-# print EXPECTED, or, for 'fail:REASON', to fail with a message
-# REASON matches as an extended regular expression
-pin_case() {
-  local lane result copies=()
-  for lane in "${lanes[@]}"; do
-    cp "${workflows}/${lane}.yaml" "${pins}/${lane}.yaml"
-    if [ -z "${4:-}" ] || [ "${4}" = "${lane}" ]; then
-      sed -E -i "$3" "${pins}/${lane}.yaml"
-    fi
-    copies+=("${pins}/${lane}.yaml")
-  done
-  if metadata_pin_of "${copies[@]}" > "${pins}/out"; then
-    result=$(cat "${pins}/out")
-  elif [[ "$2" == fail:* ]] && grep -qE "${2#fail:}" "${pins}/out"; then
-    result=$2
-  else
-    result="fail: $(cat "${pins}/out")"
-  fi
-  check "pins: $1" "${result}" "$2"
-}
-uses_line="(uses: ${metadata_action}@)[0-9a-f]{40}  # v[0-9.]+\$"
-pin_line="(${metadata_action}@[0-9a-f]{40})  # v[0-9.]+\$"
-pin_case 'a bump moving every call to one newer pin passes' "${bumped_sha}" \
-  "s|${uses_line}|\\1${bumped_sha}  # v${bumped_version}|"
-pin_case 'a release at the floor passes' "${bumped_sha}" \
-  "s|${uses_line}|\\1${bumped_sha}  # v${metadata_floor}|"
-pin_case 'a two-digit patch release above the floor passes' "${bumped_sha}" \
-  "s|${uses_line}|\\1${bumped_sha}  # v0.5.10|"
-pin_case 'one workflow at a different pin fails' 'fail:but another call pins' \
-  "s|${uses_line}|\\1${bumped_sha}  # v${bumped_version}|" merge
-pin_case 'a second call at a different pin fails' 'fail:but another call pins' \
-  "\$a\\      - uses: ${metadata_action}@${bumped_sha}  # v${bumped_version}" \
-  build-test
-pin_case 'one workflow naming another version for the pin fails' \
-  'fail:but another call pins' \
-  "s|${pin_line}|\\1  # v${bumped_version}|" \
-  build-test-release
-pin_case 'a pin older than the floor (v0.3.3) fails' 'fail:older than' \
-  "s|${uses_line}|\\1${bumped_sha}  # v0.3.3|"
-pin_case 'a pin just below the floor (v0.5.3) fails' 'fail:older than' \
-  "s|${uses_line}|\\1${bumped_sha}  # v0.5.3|"
-pin_case 'a pin without its version comment fails' 'fail:not a full' \
-  "s|${pin_line}|\\1|" merge
-pin_case 'a tag ref fails' 'fail:not a full' \
-  "s|${uses_line}|\\1v0.5.5  # v0.5.5|"
-pin_case 'a short SHA fails' 'fail:not a full' \
-  "s|${uses_line}|\\1f4417bd  # v0.5.5|"
-pin_case 'a branch ref fails' 'fail:not a full' \
-  "s|${uses_line}|\\1main  # v0.5.5|" build-test
-pin_case 'a workflow that never calls the action fails' \
-  'fail:never calls' \
-  "\\#uses: ${metadata_action}@#d" merge
+# The commit the verify lane runs, read from the workflow under test
+metadata_pin=$(step_field "${verify}" repository-metadata repo-metadata \
+  uses | cut -s -d@ -f2)
 
 # The detection runs in repository-metadata, on the metadata step,
 # behind the gate and the scope step's skip
@@ -1542,7 +1339,7 @@ done < "${work}/altered"
 # pin from that action's own metadata, so the two cannot drift apart
 action='lfreleng-actions/dependency-change-action'
 if [ -z "${metadata_pin}" ]; then
-  echo "FAIL: no shared ${metadata_action} pin to fetch; see above"
+  echo "FAIL: build-test.yaml calls ${metadata_action} with no ref"
   exit 1
 fi
 if [ -n "${REPOSITORY_METADATA_ACTION_DIR:-}" ]; then
@@ -1556,7 +1353,7 @@ else
 fi
 head=$(git -C "${metadata_dir}" rev-parse HEAD)
 if [ "${head}" != "${metadata_pin}" ]; then
-  echo "FAIL: ${metadata_dir} is at ${head}, but the workflows pin" \
+  echo "FAIL: ${metadata_dir} is at ${head}, but build-test.yaml pins" \
     "${metadata_pin}"
   exit 1
 fi
