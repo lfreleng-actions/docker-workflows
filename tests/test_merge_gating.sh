@@ -7,7 +7,8 @@
 # passed, and a gate disabled by its input must not hold it back
 # (#90). The dry-run legs in testing.yaml prove the passing and
 # disabled cases end to end, but cannot fail a gate without failing
-# the run, so this test covers the failure cases.
+# the run, so this test covers the failure cases. It also checks
+# release test concurrency and the release attachment/promotion gates.
 #
 # It extracts the job's 'if:' expression from merge.yaml and
 # evaluates it, as GitHub would, over named cases and then over every
@@ -28,7 +29,27 @@ if [ -z "${expr}" ] || [ "${expr}" = 'null' ]; then
   exit 1
 fi
 
-EXPR="${expr}" python3 - <<'EOF'
+tests_expr=$(yq -r '.jobs.tests.if' \
+  "${root}/.github/workflows/build-test-release.yaml")
+tests_needs=$(yq -r '.jobs.tests.needs[]' \
+  "${root}/.github/workflows/build-test-release.yaml")
+attach_expr=$(yq -r '.jobs."attach-artefacts".if' \
+  "${root}/.github/workflows/build-test-release.yaml")
+attach_needs=$(yq -r '.jobs."attach-artefacts".needs[]' \
+  "${root}/.github/workflows/build-test-release.yaml")
+promote_expr=$(yq -r '.jobs."promote-release".if' \
+  "${root}/.github/workflows/build-test-release.yaml")
+promote_needs=$(yq -r '.jobs."promote-release".needs[]' \
+  "${root}/.github/workflows/build-test-release.yaml")
+
+EXPR="${expr}" \
+  TESTS_EXPR="${tests_expr}" \
+  TESTS_NEEDS="${tests_needs}" \
+  ATTACH_EXPR="${attach_expr}" \
+  ATTACH_NEEDS="${attach_needs}" \
+  PROMOTE_EXPR="${promote_expr}" \
+  PROMOTE_NEEDS="${promote_needs}" \
+  python3 - <<'EOF'
 import itertools
 import os
 import re
@@ -37,42 +58,50 @@ import sys
 GATES = ("dockerfile-lint", "tests", "sbom", "grype")
 TOGGLES = ("lint_enabled", "sbom_enabled", "grype_enabled")
 RESULTS = ("success", "failure", "skipped", "cancelled")
+RELEASE_RESULTS = ("success", "failure", "skipped", "cancelled")
+RELEASE_TOGGLES = ("lint_enabled", "sbom_enabled", "grype_enabled")
 
-source = os.environ["EXPR"].strip()
-body = re.fullmatch(r"\$\{\{(.*)\}\}", source, re.S)
-if not body:
-    sys.exit(f"FAIL: not a ${{{{ }}}} expression: {source}")
-body = body.group(1)
+def compile_expression(expression, label):
+    source = expression.strip()
+    match = re.fullmatch(r"\$\{\{(.*)\}\}", source, re.S)
+    if not match:
+        sys.exit(f"FAIL: {label} is not a ${{{{ }}}} expression: {source}")
+    body = match.group(1)
 
-# Translate the subset of the expression language the condition uses
-# into Python. Anything outside that subset fails the test rather
-# than being guessed at.
-allowed = re.compile(
-    r"""\s+|\(|\)|&&|\|\||==|!=|!|'[^']*'|cancelled\(\)
-    |needs\.[A-Za-z0-9_-]+\.result|inputs\.[A-Za-z0-9_]+""",
-    re.X,
-)
-out, pos = [], 0
-while pos < len(body):
-    m = allowed.match(body, pos)
-    if not m:
-        sys.exit(f"FAIL: unsupported syntax at: {body[pos:pos + 40]!r}")
-    tok = m.group(0)
-    if tok == "&&":
-        tok = " and "
-    elif tok == "||":
-        tok = " or "
-    elif tok == "!":
-        tok = " not "
-    elif tok == "cancelled()":
-        tok = "cancelled"
-    elif tok.startswith("needs."):
-        tok = f"needs[{tok.split('.')[1]!r}]"
-    elif tok.startswith("inputs."):
-        tok = f"inputs[{tok.split('.')[1]!r}]"
-    out.append(tok)
-    pos = m.end()
-code = compile("".join(out).strip(), "snapshot-publish.if", "eval")
+    # Translate only the supported condition syntax; reject everything
+    # else instead of guessing at workflow expression semantics.
+    allowed = re.compile(
+        r"""\s+|\(|\)|&&|\|\||==|!=|!|'[^']*'|cancelled\(\)
+        |needs\.[A-Za-z0-9_-]+\.result|inputs\.[A-Za-z0-9_]+""",
+        re.X,
+    )
+    out, pos = [], 0
+    while pos < len(body):
+        token = allowed.match(body, pos)
+        if not token:
+            sys.exit(
+                f"FAIL: unsupported syntax in {label} at: "
+                f"{body[pos:pos + 40]!r}"
+            )
+        value = token.group(0)
+        if value == "&&":
+            value = " and "
+        elif value == "||":
+            value = " or "
+        elif value == "!":
+            value = " not "
+        elif value == "cancelled()":
+            value = "cancelled"
+        elif value.startswith("needs."):
+            value = f"needs[{value.split('.')[1]!r}]"
+        elif value.startswith("inputs."):
+            value = f"inputs[{value.split('.')[1]!r}]"
+        out.append(value)
+        pos = token.end()
+    return compile("".join(out).strip(), f"{label}.if", "eval"), body
+
+
+code, body = compile_expression(os.environ["EXPR"], "snapshot-publish")
 
 missing = [g for g in GATES if f"needs.{g}.result" not in body]
 if missing:
@@ -152,8 +181,341 @@ for results in itertools.product(RESULTS, repeat=len(GATES)):
             failures += 1
 print(f"ok: {combos} result/toggle combinations hold the invariants")
 
+if failures == 0:
+    print("All merge gating tests passed")
+
+
+def parse_needs(raw, label):
+    values = raw.splitlines()
+    if (not values
+            or any(not re.fullmatch(r"[a-z0-9-]+", value)
+                   for value in values)
+            or len(values) != len(set(values))):
+        sys.exit(f"FAIL: malformed or missing {label} needs: {raw!r}")
+    return set(values)
+
+
+def check(description, condition):
+    global failures
+    if condition:
+        print(f"ok: {description}")
+    else:
+        print(f"FAIL: {description}")
+        failures += 1
+
+
+TESTS_NEEDS = parse_needs(os.environ["TESTS_NEEDS"], "tests")
+ATTACH_NEEDS = parse_needs(os.environ["ATTACH_NEEDS"], "attach-artefacts")
+PROMOTE_NEEDS = parse_needs(os.environ["PROMOTE_NEEDS"], "promote-release")
+tests_code, tests_body = compile_expression(
+    os.environ["TESTS_EXPR"], "release tests"
+)
+attach_code, attach_body = compile_expression(
+    os.environ["ATTACH_EXPR"], "release attachment"
+)
+promote_code, promote_body = compile_expression(
+    os.environ["PROMOTE_EXPR"], "release promotion"
+)
+
+check(
+    "release tests need only build, docker-metadata and tag-validate",
+    TESTS_NEEDS == {"build", "docker-metadata", "tag-validate"},
+)
+check(
+    "release attachment directly needs all audit and data jobs",
+    ATTACH_NEEDS == {
+        "tag-validate", "docker-metadata", "build", "tests",
+        "dockerfile-lint", "sbom", "grype",
+    },
+)
+check(
+    "release promotion keeps its tag, build, attachment and signing needs",
+    PROMOTE_NEEDS == {"tag-validate", "build", "attach-artefacts", "sign"},
+)
+
+release_conditions = (
+    ("release tests", tests_body, TESTS_NEEDS),
+    ("release attachment", attach_body, ATTACH_NEEDS),
+    ("release promotion", promote_body, PROMOTE_NEEDS),
+)
+for label, expression, needs in release_conditions:
+    references = set(re.findall(r"needs\.([A-Za-z0-9_-]+)\.result", expression))
+    check(f"{label} references only direct needs", references <= needs)
+    check(f"{label} explicitly checks cancellation", "!cancelled()" in expression)
+print("Release wiring assertions complete")
+if failures == 0:
+    print("Release wiring checks passed")
+
+
+def evaluate(compiled, results, toggles, cancelled):
+    return bool(eval(compiled, {}, {
+        "needs": results,
+        "inputs": toggles,
+        "cancelled": cancelled,
+    }))
+
+
+def release_test_case(description, expected, results=None, cancelled=False,
+                      **toggles):
+    actual_results = {
+        "build": "success",
+        "docker-metadata": "success",
+        "tag-validate": "success",
+        "dockerfile-lint": "success",
+        "sbom": "success",
+        "grype": "success",
+    }
+    actual_results.update(results or {})
+    actual_toggles = dict.fromkeys(RELEASE_TOGGLES, True)
+    actual_toggles.update(toggles)
+    check(
+        description,
+        evaluate(tests_code, actual_results, actual_toggles, cancelled)
+        == expected,
+    )
+
+
+release_test_case("release tests run after a successful build", True)
+for audit in ("dockerfile-lint", "sbom", "grype"):
+    release_test_case(
+        f"failed {audit} does not gate release tests",
+        True,
+        {audit: "failure"},
+    )
+release_test_case(
+    "empty test_command still admits the release tests job",
+    True,
+    test_command="",
+)
+for result in ("failure", "skipped", "cancelled"):
+    release_test_case(
+        f"{result} build blocks release tests",
+        False,
+        {"build": result},
+    )
+release_test_case("cancelled workflow blocks release tests", False, cancelled=True)
+
+release_test_combinations = 0
+release_test_matrix_passes = True
+for build, audits, flags, is_cancelled in itertools.product(
+        RELEASE_RESULTS,
+        itertools.product(RELEASE_RESULTS, repeat=3),
+        itertools.product((True, False), repeat=3),
+        (False, True)):
+    release_test_combinations += 1
+    results = {
+        "build": build,
+        "dockerfile-lint": audits[0],
+        "sbom": audits[1],
+        "grype": audits[2],
+    }
+    toggles = dict(zip(RELEASE_TOGGLES, flags))
+    expected = build == "success" and not is_cancelled
+    actual = evaluate(tests_code, results, toggles, is_cancelled)
+    if actual != expected:
+        release_test_matrix_passes = False
+check(
+    f"release test eligibility holds for "
+    f"{release_test_combinations} result/toggle combinations",
+    release_test_matrix_passes and release_test_combinations == 4096,
+)
+
+
+def attachment_expected(results, toggles, cancelled):
+    return (
+        not cancelled
+        and results["build"] == "success"
+        and results["tests"] == "success"
+        and (
+            results["dockerfile-lint"] == "success"
+            or (results["dockerfile-lint"] == "skipped"
+                and not toggles["lint_enabled"])
+        )
+        and (
+            results["sbom"] == "success"
+            or (results["sbom"] == "skipped"
+                and not toggles["sbom_enabled"])
+        )
+        and (
+            results["grype"] == "success"
+            or (results["grype"] == "skipped"
+                and (not toggles["grype_enabled"]
+                     or not toggles["sbom_enabled"]))
+        )
+    )
+
+
+def attachment_case(description, expected, updates=None, cancelled=False,
+                    **toggles):
+    results = dict.fromkeys(ATTACH_NEEDS, "success")
+    results.update(updates or {})
+    inputs = dict.fromkeys(RELEASE_TOGGLES, True)
+    inputs.update(toggles)
+    check(
+        description,
+        evaluate(attach_code, results, inputs, cancelled) == expected,
+    )
+
+
+attachment_case("all release attachment gates pass", True)
+for job in ("build", "tests", "dockerfile-lint", "sbom", "grype"):
+    for result in ("failure", "cancelled"):
+        attachment_case(
+            f"{result} {job} blocks release attachment",
+            False,
+            {job: result},
+        )
+attachment_case(
+    "disabled lint skip permits attachment",
+    True,
+    {"dockerfile-lint": "skipped"},
+    lint_enabled=False,
+)
+attachment_case(
+    "disabled SBOM and resulting Grype skips permit attachment",
+    True,
+    {"sbom": "skipped", "grype": "skipped"},
+    sbom_enabled=False,
+)
+attachment_case(
+    "disabled Grype skip permits attachment",
+    True,
+    {"grype": "skipped"},
+    grype_enabled=False,
+)
+attachment_case(
+    "all optional audits disabled permits attachment",
+    True,
+    {
+        "dockerfile-lint": "skipped",
+        "sbom": "skipped",
+        "grype": "skipped",
+    },
+    lint_enabled=False,
+    sbom_enabled=False,
+    grype_enabled=False,
+)
+attachment_case(
+    "SBOM failure blocks attachment when Grype is disabled",
+    False,
+    {"sbom": "failure", "grype": "skipped"},
+    grype_enabled=False,
+)
+attachment_case(
+    "SBOM failure with Grype skipped blocks attachment",
+    False,
+    {"sbom": "failure", "grype": "skipped"},
+)
+for job in ("dockerfile-lint", "sbom", "grype"):
+    attachment_case(
+        f"unexpectedly skipped enabled {job} blocks attachment",
+        False,
+        {job: "skipped"},
+    )
+attachment_case("skipped tests block release attachment", False, {"tests": "skipped"})
+attachment_case("failed build blocks release attachment", False, {"build": "failure"})
+attachment_case(
+    "cancelled workflow blocks release attachment",
+    False,
+    cancelled=True,
+)
+all_audits_failed = {
+    "dockerfile-lint": "failure",
+    "sbom": "failure",
+    "grype": "failure",
+}
+release_test_case(
+    "tests remain eligible when every audit fails",
+    True,
+    all_audits_failed,
+)
+attachment_case(
+    "attachment remains blocked when every audit fails but tests can run",
+    False,
+    all_audits_failed,
+)
+
+attachment_combinations = itertools.product(
+    RELEASE_RESULTS,
+    RELEASE_RESULTS,
+    RELEASE_RESULTS,
+    RELEASE_RESULTS,
+    RELEASE_RESULTS,
+    itertools.product((True, False), repeat=3),
+    (False, True),
+)
+attachment_count = 0
+attachment_matrix_passes = True
+for build, tests, lint, sbom, grype, flags, is_cancelled in attachment_combinations:
+    attachment_count += 1
+    results = dict(zip(
+        ("build", "tests", "dockerfile-lint", "sbom", "grype"),
+        (build, tests, lint, sbom, grype),
+    ))
+    toggles = dict(zip(RELEASE_TOGGLES, flags))
+    expected = attachment_expected(results, toggles, is_cancelled)
+    actual = evaluate(attach_code, results, toggles, is_cancelled)
+    if actual != expected:
+        attachment_matrix_passes = False
+check(
+    f"release attachment eligibility holds for {attachment_count} "
+    f"result/toggle combinations",
+    attachment_matrix_passes and attachment_count == 16384,
+)
+
+
+def promotion_case(description, expected, attachment="success", sign="success",
+                   cancelled=False):
+    check(
+        description,
+        evaluate(
+            promote_code,
+            {"attach-artefacts": attachment, "sign": sign},
+            {},
+            cancelled,
+        ) == expected,
+    )
+
+
+promotion_case("successful attachment and signing permit promotion", True)
+promotion_case("failed signing blocks promotion", False, sign="failure")
+promotion_case("cancelled signing blocks promotion", False, sign="cancelled")
+promotion_case("legitimate signing skip permits promotion", True, sign="skipped")
+promotion_case("failed attachment blocks promotion", False, attachment="failure")
+promotion_case("skipped attachment blocks promotion", False, attachment="skipped")
+promotion_case(
+    "cancelled workflow blocks promotion",
+    False,
+    cancelled=True,
+)
+promotion_combinations = 0
+promotion_matrix_passes = True
+for attachment, sign, is_cancelled in itertools.product(
+        RELEASE_RESULTS, RELEASE_RESULTS, (False, True)):
+    promotion_combinations += 1
+    expected = (
+        not is_cancelled
+        and attachment == "success"
+        and sign in ("success", "skipped")
+    )
+    actual = evaluate(
+        promote_code,
+        {"attach-artefacts": attachment, "sign": sign},
+        {},
+        is_cancelled,
+    )
+    if actual != expected:
+        promotion_matrix_passes = False
+check(
+    f"release promotion eligibility holds for {promotion_combinations} "
+    f"result/cancellation combinations",
+    promotion_matrix_passes and promotion_combinations == 32,
+)
+
+if failures == 0:
+    print("Release condition checks passed")
 if failures:
     print(f"{failures} failure(s)")
     sys.exit(1)
-print("All merge gating tests passed")
+print("All release wiring and condition tests passed")
 EOF
