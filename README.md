@@ -256,14 +256,20 @@ unless the caller sets the release registries (see
 `build-test-release.yaml`:
 
 ```text
-gerrit-validate -> { repository-metadata | tag-validate
-  | docker-metadata }
-docker-metadata -> { dockerfile-lint | build }
-tag-validate -> build -> sign
-build -> sbom -> grype
-{ dockerfile-lint | grype } -> tests -> attach-artefacts
-  -> promote-release
+gerrit-validate -> { repository-metadata | tag-validate }
+tag-validate -> docker-metadata -> { dockerfile-lint | build }
+build -> { tests | sbom -> grype | sign }
+{ build | tests | dockerfile-lint | sbom | grype } -> attach-artefacts
+{ attach-artefacts | sign } -> promote-release
 ```
+
+Release tests load the build's image archives and run alongside the audits,
+for single- and multi-platform builds. They do not wait for signing.
+Attachment runs after successful tests and enabled audits; its inputs
+explain which skips it accepts. Promotion also waits for signing. This
+favours earlier test feedback over avoiding test work when an audit
+fails. Version-tag image pushes still happen in the build job; this
+change does not move those pushes behind the gates.
 
 `merge.yaml`:
 

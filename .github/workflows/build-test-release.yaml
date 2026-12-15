@@ -10,10 +10,13 @@
 # Hub and/or a Nexus 3 registry, each pushed image signs with Sigstore
 # cosign (keyless)
 # and gains SLSA build provenance, and the audits gate the release:
-#   tag-validate -> build -> sign
+#   gerrit-validate -> { repository-metadata | tag-validate }
+#   tag-validate -> docker-metadata
 #   docker-metadata -> { dockerfile-lint | build }
-#   build -> { sbom -> grype } -> tests
-#     -> attach-artefacts -> promote-release
+#   build -> { tests | sbom -> grype | sign }
+#   { build | tests | dockerfile-lint | sbom | grype }
+#     -> attach-artefacts
+#   { attach-artefacts | sign } -> promote-release
 #
 # Registries:
 #   * GHCR: ghcr.io/<owner>/<name>, authenticated with GITHUB_TOKEN
@@ -2398,28 +2401,14 @@ jobs:
   tests:
     name: 'Tests'
     runs-on: ubuntu-latest
-    # Deferred until the audit operations (hadolint and Grype) pass,
-    # so the expensive test hook is skipped when either audit fails
-    # (gating inversion: audits gate tests on releases).
-    #
-    # A skipped result is accepted ONLY when a toggle explains it. A
-    # bare 'skipped' is ambiguous: grype also skips when the sbom job
-    # FAILS, and treating that as acceptable would let a release run
-    # with no scan performed at all.
-    #
-    # sbom is a direct dependency for the same reason. With
-    # grype_enabled false, a genuine SBOM failure would otherwise be
-    # invisible here: grype skips either way, and the grype clause
-    # would accept that skip on the toggle alone.
     needs:
       - 'build'
       - 'docker-metadata'
       - 'tag-validate'
-      - 'dockerfile-lint'
-      - 'sbom'
-      - 'grype'
-    # yamllint disable-line rule:line-length
-    if: ${{ !cancelled() && needs.build.result == 'success' && (needs.dockerfile-lint.result == 'success' || (needs.dockerfile-lint.result == 'skipped' && !inputs.lint_enabled)) && (needs.sbom.result == 'success' || (needs.sbom.result == 'skipped' && !inputs.sbom_enabled)) && (needs.grype.result == 'success' || (needs.grype.result == 'skipped' && (!inputs.grype_enabled || !inputs.sbom_enabled))) }}
+    # Tests consume the build's image archives, not audit or signing
+    # outputs. Run alongside audits; attach-artefacts enforces their
+    # results before release assets can be attached.
+    if: ${{ !cancelled() && needs.build.result == 'success' }}
     permissions:
       contents: read
     timeout-minutes: 15
@@ -2528,27 +2517,18 @@ jobs:
       - 'docker-metadata'
       - 'build'
       - 'tests'
-    # A skipped job taints everything downstream of it, however far
-    # away, and an intermediate job that rescues itself does not
-    # clear the taint for its own dependents. So when lint_enabled,
-    # sbom_enabled or grype_enabled is false, this job is skipped
-    # even though all four jobs it needs have succeeded: tests
-    # survives the skip with !cancelled() and passes, and this job
-    # is skipped anyway.
-    #
-    # Without this guard a release with any audit disabled published
-    # its images and then stopped: no artefacts attached, and
-    # promote-release skipped in turn on its attach-artefacts
-    # result, leaving the release a draft with every job green.
-    #
-    # Checking build and tests explicitly keeps the gating intact.
-    # tests is skipped rather than failed when an audit it requires
-    # fails, so requiring success here still blocks a release whose
-    # audits did not pass, while allowing one whose audits were
-    # never asked for. tag-validate and docker-metadata need no
-    # check of their own: build cannot succeed unless both did.
+      - 'dockerfile-lint'
+      - 'sbom'
+      - 'grype'
+    # Tests and audits run independently; require both before editing
+    # the release. Accept an audit skip only when its input explains
+    # it. Keep sbom direct: its failure must block attachment even
+    # when Grype is disabled or skips because generation failed.
+    # !cancelled() permits disabled audits without relying on the
+    # implicit success() check, while explicit results keep failures
+    # and unexplained skips from admitting attachment.
     # yamllint disable-line rule:line-length
-    if: ${{ !cancelled() && needs.build.result == 'success' && needs.tests.result == 'success' }}
+    if: ${{ !cancelled() && needs.build.result == 'success' && needs.tests.result == 'success' && (needs.dockerfile-lint.result == 'success' || (needs.dockerfile-lint.result == 'skipped' && !inputs.lint_enabled)) && (needs.sbom.result == 'success' || (needs.sbom.result == 'skipped' && !inputs.sbom_enabled)) && (needs.grype.result == 'success' || (needs.grype.result == 'skipped' && (!inputs.grype_enabled || !inputs.sbom_enabled))) }}
     permissions:
       contents: write  # IMPORTANT: needed to edit release, attach artefacts
     timeout-minutes: 5
