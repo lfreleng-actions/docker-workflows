@@ -1998,7 +1998,7 @@ jobs:
       - name: 'Generate image SBOMs'
         id: sbom
         # yamllint disable-line rule:line-length
-        uses: lfreleng-actions/sbom-action@c72accdbe6dfdabcf1d21c617d23aef46ca785cd  # v0.10.2
+        uses: lfreleng-actions/sbom-action@64de1d9012753f5b31e8950fb222c7e8c476fd0c  # v0.10.3
         with:
           mode: image
           image_archive_directory: ${{ runner.temp }}/docker-archives
