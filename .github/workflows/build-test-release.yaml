@@ -2599,7 +2599,7 @@ jobs:
       - name: 'Attach artefacts to release'
         if: ${{ !inputs.dry_run }}
         # yamllint disable-line rule:line-length
-        uses: lfreleng-actions/release-assets-action@93cdb55d4a7894b806288b12d9df384976b28c62  # v0.1.7
+        uses: lfreleng-actions/release-assets-action@e5edc2cc05a90da5e3590d89865271827f5f9c08  # v0.1.8
         with:
           # Drop the SBOM glob when generation is disabled: the
           # action fails on a pattern that matches no file.
